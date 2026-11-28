@@ -4,6 +4,8 @@ Kør hele filen i en ny Spyder-konsol. Blokke køres derefter i rækkefølge.
 Originaldata bevares. Eksplorativ genberegning, ikke en urørt sluttest.
 K-means og det senere 40-feature-spor er ikke del af dette bilag.
 """
+"Omfatter også tilpasning til fem z-variable og afprøvning på fem lokale vibrationsmålinger uden lokal gentræning”
+
 # %% 0. Pakker og indstillinger
 from pathlib import Path
 import hashlib
@@ -274,3 +276,255 @@ metadata = {'data_sha256': hashlib.sha256(DATAFIL.read_bytes()).hexdigest(),
 (MAPPE/'koerselsoplysninger.json').write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding='utf-8')
 tabel(pd.DataFrame(figurregister), '12_figurregister')
 print('Færdig. Figurer:', len(figurregister), 'Gemte resultater i:', MAPPE)
+
+# %% Isolation Forest: sammenhæng mellem afvigelsesscore og slid
+
+print(
+    alarmoversigt[
+        [
+            'tool',
+            'Spearman_Vb_score',
+            'alarm_5_af_7_foerste_Vb'
+        ]
+    ]
+    .round(3)
+    .to_string(index=False)
+)
+# %% Indlæs SQL-fil uden filvælger
+from pathlib import Path
+import re
+import pandas as pd
+
+sql_sti = Path(
+    r"C:\Users\Dorte\OneDrive\AU Herning\7. semester"
+    r"\ML\ML_model\ML_ren\Vibration_timeresponse.sql"
+)
+
+if not sql_sti.is_file():
+    raise FileNotFoundError(
+        f"SQL-filen skal ligge her:\n{sql_sti}"
+    )
+
+sql_tekst = sql_sti.read_text(encoding="utf-8-sig")
+
+maalinger = re.findall(
+    r"\(\s*(\d+)\s*,\s*'(-?\d+\.\d+)'\s*\)",
+    sql_tekst
+)
+
+if not maalinger:
+    raise ValueError("Ingen målinger fundet i SQL-filen.")
+
+lokal_sql_df = pd.DataFrame(maalinger, columns=["id", "acc"])
+lokal_sql_df = lokal_sql_df.astype({"id": int, "acc": float})
+
+print("SQL-filen er indlæst.")
+print("Antal målinger:", len(lokal_sql_df))
+print(lokal_sql_df.head().to_string(index=False))
+   
+    # %% Beregn statistiske mål fra lokale vibrationsmålinger
+import numpy as np
+from scipy.stats import skew, kurtosis
+
+lokalt_signal = lokal_sql_df["acc"].to_numpy()
+
+lokale_maal = pd.Series({
+    "RMS": np.sqrt(np.mean(lokalt_signal**2)),
+    "SK": skew(lokalt_signal, bias=False),
+    "MEAN": np.mean(lokalt_signal),
+    "MAX": np.max(lokalt_signal),
+    "KURT": kurtosis(lokalt_signal, fisher=True, bias=False)
+})
+
+print("Statistiske mål for den lokale måleserie:")
+print(lokale_maal.round(6).to_string())
+
+# %% Switchback: Isolation Forest med fem z-variable
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
+from scipy.stats import spearmanr
+from joblib import dump
+
+FEATURES_Z = [
+    "Az2_RMS", "Az2_SK", "Az2_MEAN", "Az2_MAX", "Az2_KURT"
+]
+
+z_modeller = {}
+z_oversigt = []
+
+# Samme værktøjer og baselineprincip som i den oprindelige analyse.
+for z_tool in iso_tools:
+    z_data = df.loc[
+        df["tool"] == z_tool, ["Vb"] + FEATURES_Z
+    ].reset_index(drop=True)
+
+    z_n = len(z_data)
+    z_nb = min(max(10, int(z_n * 0.20)), z_n - 1)
+
+    z_scaler = StandardScaler().fit(
+        z_data[FEATURES_Z].iloc[:z_nb]
+    )
+    z_input = z_scaler.transform(z_data[FEATURES_Z])
+
+    z_model = IsolationForest(
+        n_estimators=300,
+        contamination="auto",
+        random_state=42
+    )
+    z_model.fit(z_input[:z_nb])
+
+    z_score = -z_model.decision_function(z_input)
+
+    z_baseline_score = pd.Series(z_score[:z_nb])
+    z_q1, z_q3 = z_baseline_score.quantile([0.25, 0.75])
+    z_taerskel = z_q3 + 1.5 * (z_q3 - z_q1)
+
+    z_over = pd.Series(z_score[z_nb:] > z_taerskel)
+    z_alarm = z_over.rolling(7, min_periods=7).sum().ge(5)
+    z_alarm_positioner = np.flatnonzero(z_alarm.to_numpy()) + z_nb
+
+    z_oversigt.append({
+        "tool": z_tool,
+        "Spearman_5_input": spearmanr(
+            z_data["Vb"], z_score
+        ).statistic,
+        "foerste_alarm_Vb": (
+            z_data["Vb"].iloc[z_alarm_positioner[0]]
+            if len(z_alarm_positioner) else np.nan
+        )
+    })
+
+    # Gem de trænede modeller med deres skalering og alarmgrænse.
+    z_modeller[z_tool] = {
+        "model": z_model,
+        "scaler": z_scaler,
+        "features": FEATURES_Z.copy(),
+        "taerskel": z_taerskel
+    }
+
+z_oversigt = pd.DataFrame(z_oversigt)
+
+z_sammenligning = alarmoversigt[
+    ["tool", "Spearman_Vb_score"]
+].rename(columns={"Spearman_Vb_score": "Spearman_15_input"})
+z_sammenligning = z_sammenligning.merge(z_oversigt, on="tool")
+
+print(z_sammenligning.round(3).to_string(index=False))
+
+z_sammenligning.to_csv(
+    TABELMAPPE / "13_isolation_z_sammenligning.csv",
+    index=False, sep=";", decimal=",", encoding="utf-8-sig"
+)
+dump(z_modeller, MAPPE / "isolation_forest_z.joblib")
+# %% Beregn fem statistiske mål for de lokale kørsler
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from scipy.stats import skew, kurtosis
+
+maalemappe = Path(__file__).resolve().parent
+
+# Filnummer, forudgående brugstid og kørselsnummer.
+lokale_koersler = [
+    (6,   0, 2),
+    (9,  10, 2),
+    (12, 20, 2),
+    (15, 40, 2),
+    (16, 40, 3)
+]
+
+lokale_raekker = []
+
+for filnr, brugstid, koersel in lokale_koersler:
+    maalefil = maalemappe / f"Vibration_timeresponse ({filnr}).csv"
+
+    maaledata = pd.read_csv(
+        maalefil,
+        sep=";",
+        encoding="cp1252",
+        usecols=["id", "acc"],
+        dtype={"id": int, "acc": float}
+    )
+    signal = maaledata["acc"].to_numpy()
+
+    if len(signal) != 1024 or not np.isfinite(signal).all():
+        raise ValueError(f"Kontrollér måledata i {maalefil.name}")
+
+    lokale_raekker.append({
+        "filnr": filnr,
+        "brugstid_min": brugstid,
+        "koersel": koersel,
+        "antal_maalinger": len(signal),
+        "RMS": np.sqrt(np.mean(signal**2)),
+        "SK": skew(signal, bias=False),
+        "MEAN": np.mean(signal),
+        "MAX": np.max(signal),
+        "KURT": kurtosis(signal, fisher=True, bias=False)
+    })
+
+lokale_input = pd.DataFrame(lokale_raekker)
+
+print(lokale_input.round(6).to_string(index=False))
+# %% Lokal afprøvning med den gemte z-model
+from joblib import load
+
+REFERENCE_TOOL = 3
+
+gemte_z_modeller = load(maalemappe / "isolation_forest_z.joblib")
+reference = gemte_z_modeller[REFERENCE_TOOL]
+
+# Kobl de fem lokale mål til modellens inputnavne.
+statnavne = ["RMS", "SK", "MEAN", "MAX", "KURT"]
+
+lokalt_modelinput = lokale_input[statnavne].rename(
+    columns={navn: f"Az2_{navn}" for navn in statnavne}
+)
+lokalt_modelinput = lokalt_modelinput[reference["features"]]
+
+# Brug den allerede trænede skalering og model.
+lokalt_skaleret = reference["scaler"].transform(lokalt_modelinput)
+lokale_scores = -reference["model"].decision_function(lokalt_skaleret)
+
+lokalt_resultat = lokale_input[
+    ["filnr", "brugstid_min", "koersel"]
+].copy()
+
+lokalt_resultat["reference_tool"] = REFERENCE_TOOL
+lokalt_resultat["afvigelsesscore"] = lokale_scores
+lokalt_resultat["referencegraense"] = reference["taerskel"]
+lokalt_resultat["over_referencegraense"] = (
+    lokale_scores > reference["taerskel"]
+)
+
+print(lokalt_resultat.round(6).to_string(index=False))
+
+lokalt_resultat.to_csv(
+    maalemappe / "lokal_modelafproevning.csv",
+    index=False, sep=";", decimal=",", encoding="utf-8-sig"
+)
+
+# %% Sammenligning med alle referenceværktøjer
+import pandas as pd
+
+def sammenlign_referencer():
+    rækker = []
+
+    for værktøj, ref in sorted(gemte_z_modeller.items()):
+        data = lokalt_modelinput[ref["features"]]
+        skaleret = ref["scaler"].transform(data)
+        scores = -ref["model"].decision_function(skaleret)
+        grænse = ref["taerskel"]
+
+        række = {"Værktøj": værktøj}
+        for filnr, score in zip(lokale_input["filnr"], scores):
+            række[f"Fil {filnr}"] = score
+
+        række["Grænse"] = grænse
+        række["Antal over"] = int((scores > grænse).sum())
+        række["Alle scorer ens"] = bool((scores == scores[0]).all())
+        rækker.append(række)
+
+    return pd.DataFrame(rækker)
+
+sammenligning = sammenlign_referencer()
+print(sammenligning.to_string(index=False, float_format="{:.6f}".format))
